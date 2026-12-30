@@ -59,6 +59,7 @@ actor GeminiLongDictation {
         var limitReached = false
         var isPumping = false
         var openedAt = ContinuousClock.now
+        var lastEventAt = ContinuousClock.now
 
         init(start: Int) {
             self.start = start
@@ -164,7 +165,12 @@ actor GeminiLongDictation {
             var texts: [String] = []
             for result in results { texts.append(try await result.value) }
             guard !ended else { return }
-            let text = Self.joined(texts)
+            var text = ""
+            for (index, next) in texts.enumerated() {
+                // After a drop the audio is repeated from the last confirmed moment, which can be behind the text.
+                let isRepeated = index > 0 && parts[index - 1].isLost
+                text = Self.joined([text, isRepeated ? Self.withoutRepeat(of: text, in: next) : next])
+            }
             events.yield(.committed(text: text))
             finals.yield(text)
             log("finished parts=\(parts.count) seconds=\(audio.count / Self.bytesPerSecond) chars=\(text.count)")
@@ -184,6 +190,11 @@ actor GeminiLongDictation {
             if offline { realKey = apiKey; apiKey = "broken"; await dropConnection() } else { apiKey = realKey }
         }
         var partCount: Int { parts.count }
+        /// The text with this number is held back and comes together with the next one, as Gemini sometimes does.
+        private var mergedFinal = 0
+        private var finalCount = 0
+        private var heldText: String?
+        func mergeFinal(_ number: Int) { mergedFinal = number }
     #endif
 
     private func end() {
@@ -323,7 +334,8 @@ actor GeminiLongDictation {
         // The speech Gemini heard can be outside this piece, which may hold just a pause.
         let expectsText = (heardSpeech && loudSeconds(from: part.confirmed, to: end, above: 100) >= 0.5)
             || loudSeconds(from: part.confirmed, to: end, above: 200) >= 5
-        part.confirmedTexts.append(try await transcribe(piece, expectsText: expectsText))
+        let text = try await transcribe(piece, expectsText: expectsText)
+        part.confirmedTexts.append(Self.withoutRepeat(of: Self.joined(part.confirmedTexts), in: text))
         return Self.joined(part.confirmedTexts)
     }
 
@@ -337,6 +349,10 @@ actor GeminiLongDictation {
             let waited = (ContinuousClock.now - start) / .seconds(1)
             if part.isWaitingForText {
                 if waited > Self.finalTimeout { return false }
+                // Gemini can put two phrases into one text, and then the second text never comes.
+                // Nothing on the way for a second: the recording itself decides.
+                let quiet = min(waited, (ContinuousClock.now - part.lastEventAt) / .seconds(1))
+                if part.interim.isEmpty, quiet > 1 { return false }
             } else {
                 if part.confirmed >= end - Self.bytesPerSecond / 10 { return true }
                 // Gemini reports speech within 0.3 s, even a single word. After this wait there is none.
@@ -381,9 +397,16 @@ actor GeminiLongDictation {
 
     private func received(_ event: GeminiLiveConnection.Event, from connectionID: UUID) {
         guard !ended, let part = parts.last(where: { $0.connectionID == connectionID }), !part.isLost else { return }
+        part.lastEventAt = .now
         #if LIVE_TEST
+            var event = event
+            if case .final(let text) = event {
+                finalCount += 1
+                if finalCount == mergedFinal { heldText = text; log("TEST holds final \(finalCount)"); return }
+                if let held = heldText { event = .final(held + " " + text); heldText = nil }
+            }
             switch event {
-            case .final(let text): log("final \(text.split(separator: " ").count) words, sent \(part.sent / Self.bytesPerSecond) s")
+            case .final(let text): log("final \(text.split(separator: " ").count) words, sent \(part.sent / Self.bytesPerSecond) s: \(text.debugDescription.suffix(90)) | preview was: \(part.interim.debugDescription.suffix(90)) | waiting \(part.phrasesWithoutText) texts \(part.pendingTexts.count) ends \(part.pendingEnds.count)")
             case .speechStarted: log("speech started")
             case .speechEnded(let seconds): log("speech ended at \(Double(part.start) / 32_000 + seconds) s")
             default: break
@@ -479,6 +502,32 @@ actor GeminiLongDictation {
 
     private static func joined(_ texts: [String]) -> String {
         texts.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// `text` without the beginning that `earlier` already ends with. Two transcriptions of the same speech differ
+    /// in a few words, so this looks for the best alignment, not for equal text.
+    static func withoutRepeat(of earlier: String, in text: String) -> String {
+        func key(_ word: Substring) -> String { String(word.lowercased().filter { $0.isLetter || $0.isNumber }) }
+        func isSame(_ a: String, _ b: String) -> Bool {
+            a == b || a.commonPrefix(with: b).count * 5 >= max(a.count, b.count, 5) * 3
+        }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let new = words.prefix(400).map(key)  // About three minutes of speech, more would be slow to compare.
+        let old = earlier.split(whereSeparator: \.isWhitespace).suffix(new.count + 100).map(key)
+        guard !new.isEmpty, !old.isEmpty else { return text }
+
+        // scores[j]: the best match of the last words of `old` with the first j words of `new`.
+        var scores = (0...new.count).map { -$0 }
+        for word in old {
+            var next = [0]
+            for j in 1...new.count {
+                next.append(max(scores[j - 1] + (isSame(word, new[j - 1]) ? 1 : -1), scores[j] - 1, next[j - 1] - 1))
+            }
+            scores = next
+        }
+        let best = scores.indices.max { scores[$0] < scores[$1] }!
+        guard scores[best] >= min(3, new.count), scores[best] * 2 >= best else { return text }
+        return words[best...].joined(separator: " ")
     }
 
     private static func wav(_ pcm: Data) -> Data {
