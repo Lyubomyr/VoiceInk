@@ -1,9 +1,11 @@
 import Foundation
 import LLMkit
+import os
 
-/// Gemini streaming provider wrapping `LLMkit.GeminiStreamingClient`.
+/// Gemini streaming provider wrapping `GeminiLongDictationClient`.
 final class GeminiStreamingProvider: StreamingTranscriptionProvider {
-    private let client = LLMkit.GeminiStreamingClient()
+    private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "GeminiLongDictation")
+    private let client = GeminiLongDictationClient { logger.notice("\($0, privacy: .public)") }
     private let customVocabulary: [String]
     private var eventsContinuation: AsyncStream<StreamingTranscriptionEvent>.Continuation?
     private var forwardingTask: Task<Void, Never>?

@@ -193,7 +193,8 @@ class TranscriptionPipeline {
                     let resolvedEnhancementConfiguration,
                     resolvedEnhancementConfiguration.isEnabled,
                     enhancementService.isConfigured(for: resolvedEnhancementConfiguration),
-                    !shouldSkipEnhancement
+                    !shouldSkipEnhancement,
+                    !text.isEmpty
                 {
                     if shouldCancel() {
                         await finishCanceledTranscription()

@@ -1,0 +1,669 @@
+import Foundation
+import LLMkit
+
+/// Gemini live dictation that survives dropped connections and Google's 10-minute session limit.
+///
+/// Same interface as `LLMkit.GeminiStreamingClient`. One dictation runs over as many connections as it needs:
+/// - near the limit it moves to a new connection in a quiet moment;
+/// - after a drop it opens a new connection, and the audio Gemini had not confirmed yet is transcribed as a file;
+/// - with no speech at all it finishes at once with an empty text.
+///
+/// `commit()` ends the dictation and the whole transcript arrives on `finalizationEvents`. That stream finishes
+/// without a value if some audio could not be transcribed, so the full recording is used instead.
+final class GeminiLongDictationClient: Sendable {
+    let transcriptionEvents: AsyncStream<LLMkit.StreamingTranscriptionEvent>
+    let finalizationEvents: AsyncStream<String>
+    let session: GeminiLongDictation
+
+    init(log: @escaping @Sendable (String) -> Void = { _ in }) {
+        let events = AsyncStream.makeStream(of: LLMkit.StreamingTranscriptionEvent.self)
+        let finals = AsyncStream.makeStream(of: String.self)
+        transcriptionEvents = events.stream
+        finalizationEvents = finals.stream
+        session = GeminiLongDictation(events: events.continuation, finals: finals.continuation, log: log)
+    }
+
+    deinit {
+        let session = session
+        Task { await session.disconnect() }
+    }
+
+    func connect(apiKey: String, model: String, language: String?, customVocabulary: [String]) async throws {
+        try await session.connect(apiKey: apiKey, model: model, language: language, vocabulary: customVocabulary)
+    }
+
+    func sendAudioChunk(_ data: Data) async throws { await session.send(data) }
+    func commit() async throws { try await session.commit() }
+    func disconnect() async { await session.disconnect() }
+}
+
+/// Runs one spoken dictation over as many Gemini live connections as it needs.
+actor GeminiLongDictation {
+    /// A stretch of the dictation handled by one connection. Offsets are bytes from the start of the dictation.
+    private final class Part {
+        let start: Int
+        var end: Int?
+        var connection: GeminiLiveConnection?
+        var connectionID: UUID?
+        var sent: Int
+        /// Gemini has given the final text of everything before this offset.
+        var confirmed: Int
+        var confirmedTexts: [String] = []
+        /// Each spoken phrase gets a final text and an end offset. A busy server sends the offset well before the text,
+        /// so audio counts as confirmed only when both are here.
+        var pendingTexts: [String] = []
+        var pendingEnds: [Int] = []
+        var phrasesWithoutText = 0
+        var interim = ""
+        var isLost = false
+        var limitReached = false
+        var isPumping = false
+        var openedAt = ContinuousClock.now
+
+        init(start: Int) {
+            self.start = start
+            sent = start
+            confirmed = start
+        }
+
+        var texts: [String] { confirmedTexts + pendingTexts }
+        var isWaitingForText: Bool { phrasesWithoutText > 0 || !interim.isEmpty }
+
+        func confirmFinishedPhrases() {
+            while !pendingTexts.isEmpty, !pendingEnds.isEmpty {
+                confirmedTexts.append(pendingTexts.removeFirst())
+                confirmed = max(confirmed, pendingEnds.removeFirst())
+            }
+        }
+        var liveText: String { GeminiLongDictation.joined(texts + [interim]) }
+    }
+
+    private static let bytesPerSecond = 32_000  // 16 kHz mono PCM16.
+    /// Google ends a session after 10 minutes. From here on the first quiet moment is used to move on.
+    private let moveOnAfter: Double
+    private static let forceMoveOnAfter: Double = 60
+    private static let finalTimeout: Double = 8
+    private static let repeatedSeconds = 20
+    private static let pingInterval: Double = 5
+
+    private let events: AsyncStream<LLMkit.StreamingTranscriptionEvent>.Continuation
+    private let finals: AsyncStream<String>.Continuation
+    private let log: @Sendable (String) -> Void
+
+    private var apiKey = ""
+    private var batchModel = ""
+    private var language: String?
+    private var vocabulary: [String] = []
+    private var setup = ""
+
+    private var audio = Data()
+    private var levels: [Double] = []  // Loudness of each 100 ms.
+    private var parts: [Part] = []
+    private var results: [Task<String, Error>] = []
+    private var reconnecting: Task<Void, Never>?
+    private var pinging: Task<Void, Never>?
+    private var isCommitting = false
+    private var ended = false
+
+    init(
+        events: AsyncStream<LLMkit.StreamingTranscriptionEvent>.Continuation,
+        finals: AsyncStream<String>.Continuation,
+        moveOnAfter: Double = 480,
+        log: @escaping @Sendable (String) -> Void
+    ) {
+        self.events = events
+        self.finals = finals
+        self.moveOnAfter = moveOnAfter
+        self.log = { log(String($0.prefix(300))) }
+    }
+
+    // MARK: - Dictation
+
+    func connect(apiKey: String, model: String, language: String?, vocabulary: [String]) async throws {
+        guard !ended, parts.isEmpty else { throw LLMKitError.networkError("Session is already used.") }
+        self.apiKey = apiKey
+        self.language = language
+        self.vocabulary = vocabulary
+        batchModel = model.lowercased().replacingOccurrences(of: "-live", with: "")
+        setup = try GeminiLiveConnection.setupMessage(batchModel: batchModel, language: language, vocabulary: vocabulary)
+
+        let part = Part(start: 0)
+        do {
+            part.connection = try await open(part)
+            guard !ended else { throw CancellationError() }
+            parts.append(part)
+        } catch {
+            guard !ended, !Task.isCancelled else {
+                await part.connection?.close()
+                throw CancellationError()
+            }
+            log("first connection failed, trying again while recording: \(error)")
+            startPart(at: 0)
+        }
+        startPinging()
+        events.yield(.sessionStarted)
+        await pump(part)
+    }
+
+    /// Never throws: audio is kept here, so a broken connection loses nothing.
+    func send(_ chunk: Data) async {
+        guard !ended, !isCommitting else { return }
+        audio.append(chunk)
+        measureLevels()
+        guard let part = parts.last else { return }
+        await pump(part)
+        if shouldMoveOn(from: part) { moveOn(from: part) }
+    }
+
+    func commit() async throws {
+        guard !ended, let part = parts.last else { throw LLMKitError.networkError("Not connected to Gemini.") }
+        isCommitting = true
+        reconnecting?.cancel()
+        close(part, at: audio.count)
+        do {
+            var texts: [String] = []
+            for result in results { texts.append(try await result.value) }
+            guard !ended else { return }
+            let text = Self.joined(texts)
+            events.yield(.committed(text: text))
+            finals.yield(text)
+            log("finished parts=\(parts.count) seconds=\(audio.count / Self.bytesPerSecond) chars=\(text.count)")
+        } catch {
+            log("could not transcribe every part, the full recording is needed: \(error)")
+            events.yield(.error(error.localizedDescription))
+        }
+        end()
+    }
+
+    func disconnect() { end() }
+
+    #if LIVE_TEST
+        private var realKey = ""
+        func dropConnection() async { await parts.last?.connection?.kill() }
+        func setOffline(_ offline: Bool) async {
+            if offline { realKey = apiKey; apiKey = "broken"; await dropConnection() } else { apiKey = realKey }
+        }
+        var partCount: Int { parts.count }
+    #endif
+
+    private func end() {
+        guard !ended else { return }
+        ended = true
+        reconnecting?.cancel()
+        pinging?.cancel()
+        for result in results { result.cancel() }
+        for part in parts { if let connection = part.connection { Task { await connection.close() } } }
+        audio = Data()
+        events.finish()
+        finals.finish()
+    }
+
+    // MARK: - Parts
+
+    private func open(_ part: Part) async throws -> GeminiLiveConnection {
+        let id = UUID()
+        part.connectionID = id
+        let connection = GeminiLiveConnection { [weak self] event in await self?.received(event, from: id) }
+        try await connection.connect(apiKey: apiKey, setup: setup)
+        return connection
+    }
+
+    /// Sends the part's audio that has not been sent yet. After a reconnect that is faster than real time.
+    private func pump(_ part: Part) async {
+        guard !part.isPumping else { return }
+        part.isPumping = true
+        defer { part.isPumping = false }
+        while !ended, !part.isLost, let connection = part.connection {
+            let limit = part.end ?? audio.count
+            guard part.sent < limit else { return }
+            let next = min(part.sent + Self.bytesPerSecond / 5, limit)
+            let chunk = audio.subdata(in: part.sent..<next)
+            part.sent = next
+            do {
+                try await connection.send(chunk)
+            } catch {
+                lost(part, error.localizedDescription)
+            }
+        }
+    }
+
+    /// No more audio for this part. Its text arrives in `results`.
+    private func close(_ part: Part, at end: Int) {
+        guard part.end == nil else { return }
+        part.end = end
+        results.append(Task { try await self.finish(part) })
+    }
+
+    private func moveOn(from part: Part) {
+        log("moving to a new connection at \(audio.count / Self.bytesPerSecond) s")
+        close(part, at: audio.count)
+        startPart(at: audio.count)
+    }
+
+    private func startPart(at start: Int) {
+        var part = Part(start: start)
+        parts.append(part)
+        reconnecting?.cancel()
+        reconnecting = Task {
+            var delay = 0.5
+            while !Task.isCancelled, !ended {
+                do {
+                    let connection = try await open(part)
+                    guard !Task.isCancelled, !ended, !part.isLost else { return await connection.close() }
+                    if audio.count - part.start > 2 * Self.repeatedSeconds * Self.bytesPerSecond {
+                        part = splitBacklog(of: part)
+                    }
+                    part.connection = connection
+                    part.openedAt = .now
+                    log("connected again, \((audio.count - part.start) / Self.bytesPerSecond) s of audio to catch up")
+                    await pump(part)
+                    return
+                } catch {
+                    log("could not reconnect: \(error)")
+                    try? await Task.sleep(for: .seconds(delay))
+                    delay = min(delay * 2, 8)
+                }
+            }
+        }
+    }
+
+    /// After a long outage the missed audio goes as a file, and the connection gets only the last seconds.
+    private func splitBacklog(of part: Part) -> Part {
+        let cut = quietestOffset(from: audio.count - Self.repeatedSeconds * Self.bytesPerSecond, to: audio.count)
+        let next = Part(start: cut)
+        next.connectionID = part.connectionID
+        part.connectionID = nil
+        part.isLost = true
+        close(part, at: cut)
+        parts.append(next)
+        return next
+    }
+
+    private func lost(_ part: Part, _ reason: String) {
+        guard !ended, !part.isLost else { return }
+        part.isLost = true
+        if let connection = part.connection { Task { await connection.close() } }
+        // An unfinished text would be transcribed twice: its audio is after `confirmed`.
+        part.pendingTexts = []
+        log("connection lost at \(audio.count / Self.bytesPerSecond) s, confirmed up to \(part.confirmed / Self.bytesPerSecond) s: \(reason)")
+        guard part.end == nil, !isCommitting else { return }
+
+        // Sending again is fast, so the new connection repeats the last seconds. Older audio goes as a file.
+        let repeated = audio.count - Self.repeatedSeconds * Self.bytesPerSecond
+        let cut = part.confirmed >= repeated ? part.confirmed : quietestOffset(from: repeated, to: audio.count)
+        close(part, at: cut)
+        startPart(at: cut)
+    }
+
+    /// The text of a closed part: from the live connection, and from the recording where the connection failed.
+    private func finish(_ part: Part) async throws -> String {
+        if part.connection != nil, !part.isLost {
+            await pump(part)
+            while part.isPumping { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        if let connection = part.connection, !part.isLost, await confirmEverything(in: part, connection) {
+            await connection.close()
+            part.interim = ""
+            return Self.joined(part.texts)
+        }
+        try Task.checkCancellation()
+        if !part.isLost { part.isLost = true; part.pendingTexts = [] }
+        if let connection = part.connection { await connection.close() }
+        guard !ended else { throw CancellationError() }
+
+        defer { part.interim = "" }  // The preview keeps the live text until the final one is here.
+        let end = part.end ?? audio.count
+        let heardSpeech = part.isWaitingForText
+        // A room without speech measures 10–30, speech 200–800.
+        guard loudSeconds(from: part.confirmed, to: end, above: 50) >= 0.2 else {
+            return Self.joined(part.confirmedTexts)
+        }
+        let piece = audio.subdata(in: part.confirmed..<end)
+        log("transcribing \(piece.count / Self.bytesPerSecond) s from the recording")
+        // The speech Gemini heard can be outside this piece, which may hold just a pause.
+        let expectsText = (heardSpeech && loudSeconds(from: part.confirmed, to: end, above: 100) >= 0.5)
+            || loudSeconds(from: part.confirmed, to: end, above: 200) >= 5
+        part.confirmedTexts.append(try await transcribe(piece, expectsText: expectsText))
+        return Self.joined(part.confirmedTexts)
+    }
+
+    /// Asks Gemini for the rest of the text. Returns false when it did not come.
+    private func confirmEverything(in part: Part, _ connection: GeminiLiveConnection) async -> Bool {
+        do { try await connection.endAudio() } catch { return false }
+        let start = ContinuousClock.now
+        let end = part.end ?? audio.count
+        let isQuiet = loudSeconds(from: part.confirmed, to: end, above: 200) < 0.2
+        while !Task.isCancelled, !ended, !part.isLost {
+            let waited = (ContinuousClock.now - start) / .seconds(1)
+            if part.isWaitingForText {
+                if waited > Self.finalTimeout { return false }
+            } else {
+                if part.confirmed >= end - Self.bytesPerSecond / 10 { return true }
+                // Gemini reports speech within 0.3 s, even a single word. After this wait there is none.
+                if waited > (isQuiet ? 0.7 : 1) {
+                    // Sound without text can be words Gemini has not reached yet: the recording itself decides.
+                    return loudSeconds(from: part.confirmed, to: end, above: 200) < 1
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    /// Keeps trying while the dictation goes on, so a long outage costs nothing if it ends before the stop.
+    private func transcribe(_ pcm: Data, expectsText: Bool) async throws -> String {
+        var attemptsAfterStop = 0
+        while true {
+            if isCommitting { attemptsAfterStop += 1 }
+            do {
+                return try await GeminiTranscriptionClient.transcribe(
+                    audioData: Self.wav(pcm), apiKey: apiKey, model: batchModel, language: language,
+                    customVocabulary: vocabulary, timeout: 60)
+            } catch {
+                try Task.checkCancellation()
+                // Gemini answers a recording without speech with no text at all.
+                if !expectsText, let empty = error as? LLMKitError {
+                    switch empty {
+                    case .noResultReturned, .decodingError: return ""
+                    default: break
+                    }
+                }
+                log("piece of the recording failed: \(error)")
+                if attemptsAfterStop >= 2 { throw error }
+                // Stops waiting as soon as the user finishes the dictation.
+                for _ in 0..<(isCommitting ? 10 : 50) {
+                    try await Task.sleep(for: .milliseconds(100))
+                    if isCommitting, attemptsAfterStop == 0 { break }
+                }
+            }
+        }
+    }
+
+    private func received(_ event: GeminiLiveConnection.Event, from connectionID: UUID) {
+        guard !ended, let part = parts.last(where: { $0.connectionID == connectionID }), !part.isLost else { return }
+        #if LIVE_TEST
+            switch event {
+            case .final(let text): log("final \(text.split(separator: " ").count) words, sent \(part.sent / Self.bytesPerSecond) s")
+            case .speechStarted: log("speech started")
+            case .speechEnded(let seconds): log("speech ended at \(Double(part.start) / 32_000 + seconds) s")
+            default: break
+            }
+        #endif
+        switch event {
+        case .interim(let text):
+            part.interim = text
+            publish()
+        case .final(let text):
+            part.pendingTexts.append(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            part.phrasesWithoutText = max(0, part.phrasesWithoutText - 1)
+            part.interim = ""
+            part.confirmFinishedPhrases()
+            publish()
+        case .speechStarted:
+            part.phrasesWithoutText += 1
+        case .speechEnded(let seconds):
+            part.pendingEnds.append(part.start + Int(seconds * 16_000) * 2)
+            part.confirmFinishedPhrases()
+        case .endingSoon:
+            part.limitReached = true
+        case .failed(let message):
+            lost(part, message)
+        }
+    }
+
+    private func publish() {
+        let text = Self.joined(parts.map(\.liveText))
+        if !text.isEmpty { events.yield(.partial(text: text)) }
+    }
+
+    /// A dead network gives no error for a long time, but it does not answer a ping either.
+    private func startPinging() {
+        pinging = Task {
+            while !Task.isCancelled, !ended {
+                try? await Task.sleep(for: .seconds(Self.pingInterval))
+                guard !Task.isCancelled, let part = parts.last, part.end == nil, !part.isLost,
+                    let connection = part.connection
+                else { continue }
+                if await !connection.isAlive(), part.end == nil { lost(part, "no answer to a ping") }
+            }
+        }
+    }
+
+    // MARK: - Sound
+
+    private func measureLevels() {
+        let window = Self.bytesPerSecond / 10
+        while (levels.count + 1) * window <= audio.count {
+            let offset = levels.count * window
+            let sum = audio.withUnsafeBytes { raw in
+                stride(from: offset, to: offset + window, by: 2).reduce(0.0) {
+                    let sample = Double(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $1, as: Int16.self)))
+                    return $0 + sample * sample
+                }
+            }
+            levels.append((sum / Double(window / 2)).squareRoot())
+        }
+    }
+
+    private func shouldMoveOn(from part: Part) -> Bool {
+        guard part.end == nil, !part.isLost, part.connection != nil else { return false }
+        let open = max((ContinuousClock.now - part.openedAt) / .seconds(1),
+                       Double(audio.count - part.start) / Double(Self.bytesPerSecond))
+        guard open >= moveOnAfter || part.limitReached else { return false }
+        if open >= moveOnAfter + Self.forceMoveOnAfter { return true }
+        // Quiet compared with the last half minute of this speaker and room.
+        let recent = levels.suffix(300).sorted()
+        guard recent.count >= 50 else { return false }
+        let quiet = recent[recent.count / 10] * 1.2
+        // A clear pause first. If none comes, a short one is better than a cut in the middle of a word.
+        let pause = open < moveOnAfter + 40 ? 7 : 4
+        return levels.suffix(pause).allSatisfy { $0 <= quiet }
+    }
+
+    private func loudSeconds(from start: Int, to end: Int, above level: Double) -> Double {
+        let window = Self.bytesPerSecond / 10
+        let first = min(start / window, levels.count)
+        let last = max(first, min(levels.count, (end + window - 1) / window))
+        return Double(levels[first..<last].filter { $0 > level }.count) / 10
+    }
+
+    /// The middle of the quietest 0.4 s.
+    private func quietestOffset(from start: Int, to end: Int) -> Int {
+        let window = Self.bytesPerSecond / 10
+        let first = start / window + 1
+        let last = min(levels.count, end / window) - 3
+        guard last > first else { return end - end % 2 }
+        let best = (first..<last).min { levels[$0..<$0 + 4].max()! < levels[$1..<$1 + 4].max()! }!
+        return (best + 2) * window
+    }
+
+    private static func joined(_ texts: [String]) -> String {
+        texts.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private static func wav(_ pcm: Data) -> Data {
+        func bytes<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+        var data = Data("RIFF".utf8) + bytes(UInt32(36 + pcm.count)) + Data("WAVEfmt ".utf8)
+        data += bytes(UInt32(16)) + bytes(UInt16(1)) + bytes(UInt16(1)) + bytes(UInt32(16_000))
+        data += bytes(UInt32(bytesPerSecond)) + bytes(UInt16(2)) + bytes(UInt16(16))
+        return data + Data("data".utf8) + bytes(UInt32(pcm.count)) + pcm
+    }
+}
+
+/// One Gemini live transcription session of up to 10 minutes.
+/// Docs: https://aistudio.google.com/docs/live-api/live-transcribe
+actor GeminiLiveConnection {
+    enum Event: Sendable {
+        case interim(String)
+        case final(String)
+        case speechStarted
+        /// Everything up to this second of the session has its final text.
+        case speechEnded(seconds: Double)
+        case endingSoon
+        case failed(String)
+    }
+
+    private static let endpoint =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    private static let liveModels = [
+        "gemini-transcribe-1": "gemini-transcribe-live-1",
+        "gemini-3.5-transcribe": "gemini-3.5-transcribe-live",
+    ]
+    private static let handshakeTimeout: Double = 6
+
+    private let onEvent: @Sendable (Event) async -> Void
+    private var session: URLSession?
+    private var socket: URLSessionWebSocketTask?
+    private var receiver: Task<Void, Never>?
+
+    init(onEvent: @escaping @Sendable (Event) async -> Void) {
+        self.onEvent = onEvent
+    }
+
+    static func setupMessage(batchModel: String, language: String?, vocabulary: [String]) throws -> String {
+        guard let model = liveModels[batchModel] else { throw LLMKitError.unsupportedModel(batchModel) }
+        let isAuto = language?.isEmpty != false || language?.lowercased() == "auto"
+        var seen = Set<String>()
+        let terms = vocabulary
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+            .prefix(GeminiTranscriptionClient.maxVocabularyTerms)
+        return try message([
+            "setup": [
+                "model": "models/\(model)",
+                "generationConfig": ["responseModalities": ["TEXT"]],
+                "inputAudioTranscription": [
+                    "languageCodes": isAuto ? [] : [language ?? ""],
+                    "customVocabulary": Array(terms),
+                    "mode": "VERBATIM",
+                ] as [String: Any],
+            ] as [String: Any]
+        ])
+    }
+
+    func connect(apiKey: String, setup: String) async throws {
+        var components = URLComponents(string: Self.endpoint)!
+        components.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+        let session = URLSession(configuration: .ephemeral)
+        let socket = session.webSocketTask(with: components.url!)
+        self.session = session
+        self.socket = socket
+        socket.resume()
+
+        // Closing the socket ends a handshake that hangs.
+        let timer = Task {
+            try await Task.sleep(for: .seconds(Self.handshakeTimeout))
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timer.cancel() }
+        do {
+            try await socket.send(.string(setup))
+            while true {
+                let json = Self.object(from: try await socket.receive())
+                if json["setupComplete"] != nil { break }
+                if let error = json["error"] as? [String: Any] {
+                    throw LLMKitError.networkError(error["message"] as? String ?? "Gemini refused the session.")
+                }
+            }
+        } catch {
+            let reason = socket.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+            close()
+            throw reason.map { LLMKitError.networkError($0) } ?? error
+        }
+
+        receiver = Task { [weak self, onEvent] in
+            do {
+                while !Task.isCancelled {
+                    for event in Self.events(from: Self.object(from: try await socket.receive())) { await onEvent(event) }
+                }
+            } catch {
+                guard !Task.isCancelled, self != nil else { return }
+                let reason = socket.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? error.localizedDescription
+                await onEvent(.failed("code \(socket.closeCode.rawValue) \(reason)"))
+            }
+        }
+    }
+
+    func send(_ pcm: Data) async throws {
+        try await send(["audio": ["data": pcm.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]])
+    }
+
+    func endAudio() async throws { try await send(["audioStreamEnd": true]) }
+
+    func isAlive() async -> Bool {
+        guard let socket else { return false }
+        let (answers, continuation) = AsyncStream<Bool>.makeStream()
+        socket.sendPing { error in continuation.yield(error == nil) }
+        let timer = Task {
+            try await Task.sleep(for: .seconds(6))
+            continuation.yield(false)
+        }
+        defer { timer.cancel() }
+        for await answer in answers { return answer }
+        return true
+    }
+
+    #if LIVE_TEST
+        /// Breaks the socket the way a lost network does: the receiver gets an error.
+        func kill() { socket?.cancel(with: .abnormalClosure, reason: nil) }
+    #endif
+
+    func close() {
+        receiver?.cancel()
+        receiver = nil
+        socket?.cancel(with: .normalClosure, reason: nil)
+        socket = nil
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    // MARK: - Messages
+
+    private func send(_ input: [String: Any]) async throws {
+        guard let socket else { throw LLMKitError.networkError("Not connected to Gemini.") }
+        try await socket.send(.string(try Self.message(["realtimeInput": input])))
+    }
+
+    private static func message(_ object: [String: Any]) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    private static func object(from message: URLSessionWebSocketTask.Message) -> [String: Any] {
+        let data: Data
+        switch message {
+        case .string(let text): data = Data(text.utf8)
+        case .data(let bytes): data = bytes
+        @unknown default: return [:]
+        }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    static func events(from json: [String: Any]) -> [Event] {
+        var events: [Event] = []
+        let content = json["serverContent"] as? [String: Any]
+        if let interim = (content?["interimInputTranscription"] as? [String: Any])?["text"] as? String,
+            !interim.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            events.append(.interim(interim))
+        }
+        if let final = content?["inputTranscription"] as? [String: Any] {
+            events.append(.final(final["text"] as? String ?? ""))
+        }
+        if let activity = json["voiceActivity"] as? [String: Any] {
+            switch activity["type"] as? String {
+            case "ACTIVITY_START":
+                events.append(.speechStarted)
+            case "ACTIVITY_END":
+                let offset = (activity["audioOffset"] as? String ?? "").replacingOccurrences(of: "s", with: "")
+                if let seconds = Double(offset) { events.append(.speechEnded(seconds: seconds)) }
+            default:
+                break
+            }
+        }
+        if json["goAway"] != nil { events.append(.endingSoon) }
+        if let error = json["error"] as? [String: Any] {
+            events.append(.failed(error["message"] as? String ?? "Gemini reported an error."))
+        }
+        return events
+    }
+}
