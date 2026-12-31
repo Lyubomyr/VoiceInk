@@ -55,6 +55,8 @@ actor GeminiLongDictation {
         var pendingEnds: [Int] = []
         var phrasesWithoutText = 0
         var interim = ""
+        /// The live text after `confirmed` at the moment the connection failed. It misses the last words.
+        var draft = ""
         /// Gemini reported speech or text at least once.
         var heardSpeech = false
         var isLost = false
@@ -79,6 +81,13 @@ actor GeminiLongDictation {
             }
         }
         var liveText: String { GeminiLongDictation.joined(texts + [interim]) }
+
+        /// Stops using the live connection. An unfinished text would be transcribed twice: its audio is after `confirmed`.
+        func lose() {
+            isLost = true
+            draft = GeminiLongDictation.joined(pendingTexts + [interim])
+            pendingTexts = []
+        }
     }
 
     private static let bytesPerSecond = 32_000  // 16 kHz mono PCM16.
@@ -91,6 +100,13 @@ actor GeminiLongDictation {
     private static let inlineBytes = 10_000_000
     private static let secondRequestAfter: Double = 2.5
     private static let silenceTimeout: Double = 10
+    /// The live text has about one word in twenty different from the final one, so the whole piece gets this time first.
+    private static let wholePieceTime: Double = 2
+    #if LIVE_TEST
+        nonisolated(unsafe) static var tailSeconds = 10.0
+    #else
+        private static let tailSeconds = 10.0
+    #endif
     private static let pingInterval: Double = 5
 
     private let events: AsyncStream<LLMkit.StreamingTranscriptionEvent>.Continuation
@@ -298,10 +314,8 @@ actor GeminiLongDictation {
 
     private func lost(_ part: Part, _ reason: String) {
         guard !ended, !part.isLost else { return }
-        part.isLost = true
+        part.lose()
         if let connection = part.connection { Task { await connection.close() } }
-        // An unfinished text would be transcribed twice: its audio is after `confirmed`.
-        part.pendingTexts = []
         log("connection lost at \(audio.count / Self.bytesPerSecond) s, confirmed up to \(part.confirmed / Self.bytesPerSecond) s: \(reason)")
         guard part.end == nil, !isCommitting else { return }
 
@@ -326,7 +340,7 @@ actor GeminiLongDictation {
         try Task.checkCancellation()
         // A connection that worked to the end and never reported speech: a file without text only confirms it.
         let heardNothing = part.connection != nil && !part.isLost && !part.heardSpeech
-        if !part.isLost { part.isLost = true; part.pendingTexts = [] }
+        if !part.isLost { part.lose() }
         if let connection = part.connection { await connection.close() }
         guard !ended else { throw CancellationError() }
 
@@ -342,7 +356,9 @@ actor GeminiLongDictation {
         // The speech Gemini heard can be outside this piece, which may hold just a pause.
         let expectsText = !heardNothing && ((heardSpeech && loudSeconds(from: part.confirmed, to: end, above: 100) >= 0.5)
             || loudSeconds(from: part.confirmed, to: end, above: 200) >= 5)
-        let text = try await transcribe(piece, expectsText: expectsText, limit: heardNothing ? Self.silenceTimeout : nil)
+        let text = try await transcribe(
+            piece, expectsText: expectsText, limit: heardNothing ? Self.silenceTimeout : nil,
+            draft: isCommitting && part === parts.last ? part.draft : "")
         part.confirmedTexts.append(Self.withoutRepeat(of: Self.joined(part.confirmedTexts), in: text))
         return Self.joined(part.confirmedTexts)
     }
@@ -375,12 +391,12 @@ actor GeminiLongDictation {
     }
 
     /// Keeps trying while the dictation goes on, so a long outage costs nothing if it ends before the stop.
-    private func transcribe(_ pcm: Data, expectsText: Bool, limit: Double?) async throws -> String {
+    private func transcribe(_ pcm: Data, expectsText: Bool, limit: Double?, draft: String) async throws -> String {
         var attemptsAfterStop = 0
         while true {
             if isCommitting { attemptsAfterStop += 1 }
             do {
-                return pcm.count <= Self.inlineBytes ? try await firstText(pcm, limit: limit) : try await transcribeFile(pcm)
+                return pcm.count <= Self.inlineBytes ? try await firstText(pcm, limit: limit, draft: draft) : try await transcribeFile(pcm)
             } catch {
                 try Task.checkCancellation()
                 // Gemini answers a recording without speech with no text at all.
@@ -403,7 +419,8 @@ actor GeminiLongDictation {
 
     /// Audio inside the request usually answers in 1–2 s but sometimes hangs for 5–30 s. An uploaded file takes 4–6 s
     /// and rarely hangs. Both start at once, a late answer brings one more request, and the first answer wins.
-    private func firstText(_ pcm: Data, limit: Double?) async throws -> String {
+    /// With a live text (`draft`) the last seconds are asked for too: when the whole piece is late, they complete it.
+    private func firstText(_ pcm: Data, limit: Double?, draft: String) async throws -> String {
         let (answers, answer) = AsyncStream.makeStream(of: Result<String, Error>.self)
         func start(after delay: Double = 0, _ request: @escaping @Sendable () async throws -> String) -> Task<Void, Never> {
             Task {
@@ -413,7 +430,25 @@ actor GeminiLongDictation {
                 } catch { answer.yield(.failure(error)) }
             }
         }
-        let inline = [0, Self.secondRequestAfter].map { start(after: $0) { try await self.transcribeInline(pcm) } }
+        var inline = [start { try await self.transcribeInline(pcm) }]
+        if let tail = tail(of: pcm, draft: draft) {
+            let ready = ContinuousClock.now + .seconds(Self.wholePieceTime)
+            func complete(after delay: Double = 0, _ request: @escaping @Sendable () async throws -> String) -> Task<Void, Never> {
+                start(after: delay) {
+                    let text = try await self.completed(draft, with: request())
+                    try await Task.sleep(until: ready)
+                    return text
+                }
+            }
+            inline += [
+                complete { try await self.transcribeInline(tail) },
+                complete { try await self.transcribeLive(tail) },
+                complete(after: Self.secondRequestAfter) { try await self.transcribeLive(tail) },
+            ]
+        } else {
+            inline.append(start(after: Self.secondRequestAfter) { try await self.transcribeInline(pcm) })
+            if limit == nil { inline.append(start { try await self.transcribeLive(pcm) }) }
+        }
         // Google can take 20–40 s to say that there is no speech. The live connection already said so.
         let timer = limit.map { start(after: $0) { throw LLMKitError.noResultReturned } }
         // Never cancelled: it deletes its upload at the end.
@@ -432,6 +467,61 @@ actor GeminiLongDictation {
             }
         }
         throw CancellationError()
+    }
+
+    /// The last seconds of the recording from a quiet moment, or nil when the whole piece is about as short.
+    private func tail(of pcm: Data, draft: String) -> Data? {
+        let length = Int(Self.tailSeconds * Double(Self.bytesPerSecond))
+        guard !draft.isEmpty, pcm.count > length + 5 * Self.bytesPerSecond else { return nil }
+        let end = audio.count
+        return audio.subdata(in: quietestOffset(from: end - length - Self.bytesPerSecond, to: end - length + Self.bytesPerSecond)..<end)
+    }
+
+    /// The live text with its end taken from the recording.
+    private func completed(_ draft: String, with end: String) throws -> String {
+        guard let text = Self.glued(draft, end) else {
+            log("the live text and the last seconds do not meet, waiting for the whole piece")
+            throw LLMKitError.networkError("The live text ends too early.")
+        }
+        log("live text completed with the last seconds")
+        return text
+    }
+
+    /// Sends a piece through its own live connection, faster than real time. That has a separate quota: it works when
+    /// Google refuses recordings for the rest of the day (300 requests on the free tier).
+    private func transcribeLive(_ pcm: Data) async throws -> String {
+        let (events, event) = AsyncStream.makeStream(of: GeminiLiveConnection.Event.self)
+        let connection = GeminiLiveConnection { event.yield($0) }
+        try await connection.connect(apiKey: apiKey, setup: setup)
+        let timer = Task {
+            try await Task.sleep(for: .seconds(Self.finalTimeout + Double(pcm.count / Self.bytesPerSecond) / 5))
+            event.finish()
+        }
+        defer {
+            timer.cancel()
+            Task { await connection.close() }
+        }
+        for start in stride(from: 0, to: pcm.count, by: Self.bytesPerSecond / 5) {
+            try await connection.send(pcm.subdata(in: start..<min(start + Self.bytesPerSecond / 5, pcm.count)))
+        }
+        try await connection.endAudio()
+
+        var texts: [String] = []
+        var phrasesWithoutText = 0
+        var isAtEnd = false
+        for await event in events {
+            switch event {
+            case .speechStarted: phrasesWithoutText += 1
+            case .final(let text):
+                texts.append(text.trimmingCharacters(in: .whitespacesAndNewlines))
+                phrasesWithoutText = max(0, phrasesWithoutText - 1)
+            case .speechEnded(let seconds): isAtEnd = seconds >= Double(pcm.count) / Double(Self.bytesPerSecond) - 0.1
+            case .failed(let message): throw LLMKitError.networkError(message)
+            case .interim, .endingSoon: break
+            }
+            if isAtEnd, phrasesWithoutText == 0, !texts.isEmpty { return Self.joined(texts) }
+        }
+        throw LLMKitError.networkError("The last seconds got no text.")
     }
 
     private func transcribeFile(_ pcm: Data) async throws -> String {
@@ -595,10 +685,6 @@ actor GeminiLongDictation {
     /// `text` without the beginning that `earlier` already ends with. Two transcriptions of the same speech differ
     /// in a few words, so this looks for the best alignment, not for equal text.
     static func withoutRepeat(of earlier: String, in text: String) -> String {
-        func key(_ word: Substring) -> String { String(word.lowercased().filter { $0.isLetter || $0.isNumber }) }
-        func isSame(_ a: String, _ b: String) -> Bool {
-            a == b || a.commonPrefix(with: b).count * 5 >= max(a.count, b.count, 5) * 3
-        }
         let words = text.split(whereSeparator: \.isWhitespace)
         let new = words.prefix(400).map(key)  // About three minutes of speech, more would be slow to compare.
         let old = earlier.split(whereSeparator: \.isWhitespace).suffix(new.count + 100).map(key)
@@ -616,6 +702,51 @@ actor GeminiLongDictation {
         let best = scores.indices.max { scores[$0] < scores[$1] }!
         guard scores[best] >= min(3, new.count), scores[best] * 2 >= best else { return text }
         return words[best...].joined(separator: " ")
+    }
+
+    private static func key(_ word: Substring) -> String { String(word.lowercased().filter { $0.isLetter || $0.isNumber }) }
+
+    private static func isSame(_ a: String, _ b: String) -> Bool {
+        a == b || a.commonPrefix(with: b).count * 5 >= max(a.count, b.count, 5) * 3
+    }
+
+    /// `draft` up to where `end` begins, then `end`. Nil when the end of `draft` is not found in `end`:
+    /// then words between them may be missing.
+    static func glued(_ draft: String, _ end: String) -> String? {
+        let draftWords = draft.split(whereSeparator: \.isWhitespace), new = end.split(whereSeparator: \.isWhitespace)
+        let skipped = max(0, draftWords.count - new.count * 2 - 10)
+        let a = draftWords[skipped...].map(key), b = new.map(key)
+        guard !a.isEmpty, !b.isEmpty else { return nil }
+
+        // scores[i][j]: the best match of the last words before i in `a` with exactly the first j words of `b`.
+        var scores = [(0...b.count).map { -$0 }]
+        for i in 1...a.count {
+            var row = [0]
+            for j in 1...b.count {
+                row.append(max(scores[i - 1][j - 1] + (isSame(a[i - 1], b[j - 1]) ? 1 : -1), scores[i - 1][j] - 1, row[j - 1] - 1))
+            }
+            scores.append(row)
+        }
+        var i = a.count, j = (0...b.count).max { scores[i][$0] < scores[i][$1] }!
+        let overlap = j
+        var same: [(Int, Int)] = []
+        while i > 0, j > 0 {
+            let isMatch = isSame(a[i - 1], b[j - 1])
+            if scores[i][j] == scores[i - 1][j - 1] + (isMatch ? 1 : -1) {
+                i -= 1
+                j -= 1
+                if isMatch { same.append((i, j)) }
+            } else if scores[i][j] == scores[i - 1][j] - 1 {
+                i -= 1
+            } else {
+                j -= 1
+            }
+        }
+        same.reverse()
+        guard same.count >= 3, same.count * 5 >= overlap * 3 else { return nil }
+        // The first word of `end` can be cut in half, so the texts meet at the first two equal words in a row.
+        let meeting = zip(same, same.dropFirst()).first { $0.0 + 1 == $1.0 && $0.1 + 1 == $1.1 }?.0 ?? same[0]
+        return (draftWords[..<(skipped + meeting.0)] + new[meeting.1...]).joined(separator: " ")
     }
 
     private static func wav(_ pcm: Data) -> Data {
