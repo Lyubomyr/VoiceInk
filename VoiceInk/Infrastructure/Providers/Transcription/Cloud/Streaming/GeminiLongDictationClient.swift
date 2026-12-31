@@ -55,6 +55,8 @@ actor GeminiLongDictation {
         var pendingEnds: [Int] = []
         var phrasesWithoutText = 0
         var interim = ""
+        /// Gemini reported speech or text at least once.
+        var heardSpeech = false
         var isLost = false
         var limitReached = false
         var isPumping = false
@@ -85,6 +87,10 @@ actor GeminiLongDictation {
     private static let forceMoveOnAfter: Double = 60
     private static let finalTimeout: Double = 8
     private static let repeatedSeconds = 20
+    /// Google takes requests up to 20 MB, and base64 adds a third. Longer audio is uploaded as a file.
+    private static let inlineBytes = 10_000_000
+    private static let secondRequestAfter: Double = 2.5
+    private static let silenceTimeout: Double = 10
     private static let pingInterval: Double = 5
 
     private let events: AsyncStream<LLMkit.StreamingTranscriptionEvent>.Continuation
@@ -318,6 +324,8 @@ actor GeminiLongDictation {
             return Self.joined(part.texts)
         }
         try Task.checkCancellation()
+        // A connection that worked to the end and never reported speech: a file without text only confirms it.
+        let heardNothing = part.connection != nil && !part.isLost && !part.heardSpeech
         if !part.isLost { part.isLost = true; part.pendingTexts = [] }
         if let connection = part.connection { await connection.close() }
         guard !ended else { throw CancellationError() }
@@ -332,9 +340,9 @@ actor GeminiLongDictation {
         let piece = audio.subdata(in: part.confirmed..<end)
         log("transcribing \(piece.count / Self.bytesPerSecond) s from the recording")
         // The speech Gemini heard can be outside this piece, which may hold just a pause.
-        let expectsText = (heardSpeech && loudSeconds(from: part.confirmed, to: end, above: 100) >= 0.5)
-            || loudSeconds(from: part.confirmed, to: end, above: 200) >= 5
-        let text = try await transcribe(piece, expectsText: expectsText)
+        let expectsText = !heardNothing && ((heardSpeech && loudSeconds(from: part.confirmed, to: end, above: 100) >= 0.5)
+            || loudSeconds(from: part.confirmed, to: end, above: 200) >= 5)
+        let text = try await transcribe(piece, expectsText: expectsText, limit: heardNothing ? Self.silenceTimeout : nil)
         part.confirmedTexts.append(Self.withoutRepeat(of: Self.joined(part.confirmedTexts), in: text))
         return Self.joined(part.confirmedTexts)
     }
@@ -367,14 +375,12 @@ actor GeminiLongDictation {
     }
 
     /// Keeps trying while the dictation goes on, so a long outage costs nothing if it ends before the stop.
-    private func transcribe(_ pcm: Data, expectsText: Bool) async throws -> String {
+    private func transcribe(_ pcm: Data, expectsText: Bool, limit: Double?) async throws -> String {
         var attemptsAfterStop = 0
         while true {
             if isCommitting { attemptsAfterStop += 1 }
             do {
-                return try await GeminiTranscriptionClient.transcribe(
-                    audioData: Self.wav(pcm), apiKey: apiKey, model: batchModel, language: language,
-                    customVocabulary: vocabulary, timeout: 60)
+                return pcm.count <= Self.inlineBytes ? try await firstText(pcm, limit: limit) : try await transcribeFile(pcm)
             } catch {
                 try Task.checkCancellation()
                 // Gemini answers a recording without speech with no text at all.
@@ -395,6 +401,84 @@ actor GeminiLongDictation {
         }
     }
 
+    /// Audio inside the request usually answers in 1–2 s but sometimes hangs for 5–30 s. An uploaded file takes 4–6 s
+    /// and rarely hangs. Both start at once, a late answer brings one more request, and the first answer wins.
+    private func firstText(_ pcm: Data, limit: Double?) async throws -> String {
+        let (answers, answer) = AsyncStream.makeStream(of: Result<String, Error>.self)
+        func start(after delay: Double = 0, _ request: @escaping @Sendable () async throws -> String) -> Task<Void, Never> {
+            Task {
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                    answer.yield(.success(try await request()))
+                } catch { answer.yield(.failure(error)) }
+            }
+        }
+        let inline = [0, Self.secondRequestAfter].map { start(after: $0) { try await self.transcribeInline(pcm) } }
+        // Google can take 20–40 s to say that there is no speech. The live connection already said so.
+        let timer = limit.map { start(after: $0) { throw LLMKitError.noResultReturned } }
+        // Never cancelled: it deletes its upload at the end.
+        _ = start { try await self.transcribeFile(pcm) }
+        defer { for task in inline + [timer].compactMap({ $0 }) { task.cancel() } }
+
+        var failures = 0
+        for await result in answers {
+            switch result {
+            case .success(let text): return text
+            case .failure(let error):
+                failures += 1
+                // An answer without text is an answer too.
+                if case LLMKitError.noResultReturned = error { throw error }
+                if failures == inline.count + 1 { throw error }
+            }
+        }
+        throw CancellationError()
+    }
+
+    private func transcribeFile(_ pcm: Data) async throws -> String {
+        try await GeminiTranscriptionClient.transcribe(
+            audioData: Self.wav(pcm), apiKey: apiKey, model: batchModel, language: language,
+            customVocabulary: vocabulary, timeout: 60)
+    }
+
+    /// Same request as `GeminiTranscriptionClient`, with the audio inside it. Uploading a file first and deleting it
+    /// afterwards took 3 of the 5 seconds.
+    private func transcribeInline(_ pcm: Data) async throws -> String {
+        let isAuto = language?.isEmpty != false || language?.lowercased() == "auto"
+        let body: [String: Any] = [
+            "model": batchModel,
+            "input": [["type": "audio", "data": Self.wav(pcm).base64EncodedString(), "mime_type": "audio/wav"]],
+            "store": false,
+            "generation_config": [
+                "transcription_config": [
+                    "language_codes": isAuto ? [] : [language ?? ""],
+                    "custom_vocabulary": GeminiLiveConnection.terms(vocabulary),
+                    "mode": ["type": "verbatim"],
+                ] as [String: Any]
+            ],
+        ]
+        var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw LLMKitError.httpError(statusCode: status, message: String(decoding: data, as: UTF8.self))
+        }
+        let steps = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["steps"] as? [[String: Any]] ?? []
+        let text = steps.filter { $0["type"] as? String == "model_output" }
+            .flatMap { $0["content"] as? [[String: Any]] ?? [] }
+            .filter { $0["type"] as? String == "text" }
+            .compactMap { $0["text"] as? String }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw LLMKitError.noResultReturned }
+        return text
+    }
+
     private func received(_ event: GeminiLiveConnection.Event, from connectionID: UUID) {
         guard !ended, let part = parts.last(where: { $0.connectionID == connectionID }), !part.isLost else { return }
         part.lastEventAt = .now
@@ -412,6 +496,10 @@ actor GeminiLongDictation {
             default: break
             }
         #endif
+        switch event {
+        case .interim, .final, .speechStarted: part.heardSpeech = true
+        default: break
+        }
         switch event {
         case .interim(let text):
             part.interim = text
@@ -572,22 +660,26 @@ actor GeminiLiveConnection {
     static func setupMessage(batchModel: String, language: String?, vocabulary: [String]) throws -> String {
         guard let model = liveModels[batchModel] else { throw LLMKitError.unsupportedModel(batchModel) }
         let isAuto = language?.isEmpty != false || language?.lowercased() == "auto"
-        var seen = Set<String>()
-        let terms = vocabulary
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
-            .prefix(GeminiTranscriptionClient.maxVocabularyTerms)
         return try message([
             "setup": [
                 "model": "models/\(model)",
                 "generationConfig": ["responseModalities": ["TEXT"]],
                 "inputAudioTranscription": [
                     "languageCodes": isAuto ? [] : [language ?? ""],
-                    "customVocabulary": Array(terms),
+                    "customVocabulary": terms(vocabulary),
                     "mode": "VERBATIM",
                 ] as [String: Any],
             ] as [String: Any]
         ])
+    }
+
+    static func terms(_ vocabulary: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array(
+            vocabulary
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+                .prefix(GeminiTranscriptionClient.maxVocabularyTerms))
     }
 
     func connect(apiKey: String, setup: String) async throws {

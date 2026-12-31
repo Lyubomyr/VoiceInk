@@ -77,8 +77,10 @@ class RecordingShortcutManager: ObservableObject {
         }
     }
 
-    private static func canHandleShortcutAction(for recordingState: RecordingState) -> Bool {
-        recordingState != .transcribing && recordingState != .enhancing && recordingState != .busy
+    private static func canHandleShortcutAction(for engine: VoiceInkEngine) -> Bool {
+        let recordingState = engine.recordingState
+        return engine.canRecordDuringTranscription
+            || recordingState != .transcribing && recordingState != .enhancing && recordingState != .busy
     }
 
     init(engine: VoiceInkEngine, recorderUIManager: RecorderUIManager) {
@@ -103,7 +105,7 @@ class RecordingShortcutManager: ObservableObject {
 
         let shortcutModeHandler = RecordingShortcutModeHandler(
             canHandleShortcutAction: {
-                Self.canHandleShortcutAction(for: engine.recordingState)
+                Self.canHandleShortcutAction(for: engine)
             },
             isRecorderVisible: {
                 recorderUIManager.isRecorderPanelVisible
@@ -163,6 +165,10 @@ class RecordingShortcutManager: ObservableObject {
         }
         ShortcutDiagnostics.notice("configuration primarySelection=\(self.primaryRecordingShortcut.rawValue) primaryMode=\(self.primaryRecordingShortcutMode.rawValue) secondarySelection=\(self.secondaryRecordingShortcut.rawValue) secondaryMode=\(self.secondaryRecordingShortcutMode.rawValue)")
         ShortcutDiagnostics.observeEnvironment(reason: "startup", force: true)
+        // Without Input Monitoring macOS sends the shortcut tap no letters, only modifiers: Option+V does nothing.
+        if ControlPermission.isGranted, !CGPreflightListenEventAccess() {
+            ShortcutDiagnostics.warning("input-monitoring result=missing requested=\(CGRequestListenEventAccess())")
+        }
 
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -511,7 +517,7 @@ final class RecordingShortcutModeHandler {
                 return
             }
 
-            if !isRecorderVisible() {
+            if !isRecorderVisible() || recordingState() == .transcribing {
                 guard canHandleShortcutAction() else {
                     logDecision(action, phase: "recording", result: "ignored-engine-state")
                     return
@@ -523,7 +529,7 @@ final class RecordingShortcutModeHandler {
             }
 
         case .pushToTalk:
-            if !isRecorderVisible() {
+            if !isRecorderVisible() || recordingState() == .transcribing {
                 guard canHandleShortcutAction() else {
                     logDecision(action, phase: "recording", result: "ignored-engine-state")
                     return
@@ -679,6 +685,7 @@ final class RecordingShortcutModeHandler {
     }
 
     private var canCurrentShortcutPressCancelAccidentalStart: Bool {
-        !isRecorderVisible() && recordingState() == .idle
+        // During a transcription the press starts a new recording, so a chord such as Command-C must cancel it too.
+        (!isRecorderVisible() && recordingState() == .idle) || (recordingState() == .transcribing && canHandleShortcutAction())
     }
 }

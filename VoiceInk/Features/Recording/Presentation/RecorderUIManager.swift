@@ -233,6 +233,9 @@ class RecorderUIManager: ObservableObject, RecorderPanelPresenting {
             switch engine.recordingState {
             case .recording:
                 await engine.toggleRecord(modeId: modeId)
+            case .transcribing where engine.canRecordDuringTranscription:
+                SoundManager.shared.playStartSound()
+                await engine.toggleRecord(modeId: modeId)
             case .starting, .transcribing, .enhancing:
                 await cancelRecording()
             case .idle:

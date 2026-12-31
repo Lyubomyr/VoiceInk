@@ -178,6 +178,12 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
     // MARK: - Toggle Record
 
+    /// A new dictation can start while the last one is still being transcribed: the microphone is already free,
+    /// and the running pipeline has its own session, so its text is pasted when it is ready.
+    var canRecordDuringTranscription: Bool {
+        recordingState == .transcribing && activePipelineTranscriptionID != nil && !activePipelineUseCase.isAssistantFollowUp
+    }
+
     func toggleRecord(modeId: UUID? = nil, isAssistantFollowUp: Bool = false, sendAfterPaste: Bool = false) async {
         if recordingState == .starting {
             await cancelRecording()
@@ -244,6 +250,9 @@ class VoiceInkEngine: NSObject, ObservableObject {
             let recordingUseCase: RecordingUseCase = canContinueAssistantSession ? .assistantFollowUp : .newSession
 
             activePipelineTranscriptionID = nil
+            // A pipeline still running keeps its session. Canceling this recording must not reach it.
+            currentSession = nil
+            currentSessionTranscriptionConfiguration = nil
             shouldCancelRecording = false
             partialTranscript = ""
             activeRecordingUseCase = recordingUseCase

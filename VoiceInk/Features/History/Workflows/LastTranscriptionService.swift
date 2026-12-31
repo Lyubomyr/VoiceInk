@@ -20,6 +20,30 @@ class LastTranscriptionService: ObservableObject {
         }
     }
 
+    /// The dictation whose text came last. It is not always the newest one: a new recording can start before that.
+    @MainActor private static var lastFinishedID: UUID?
+
+    @MainActor static func didFinish(_ transcription: Transcription) {
+        guard transcription.transcriptionStatus == TranscriptionStatus.completed.rawValue, !transcription.text.isEmpty
+        else { return }
+        lastFinishedID = transcription.id
+    }
+
+    /// Skips dictations without a text to paste: still running, failed, canceled or silent.
+    @MainActor private static func lastFinishedTranscription(from modelContext: ModelContext) -> Transcription? {
+        if let id = lastFinishedID {
+            let descriptor = FetchDescriptor<Transcription>(predicate: #Predicate { $0.id == id })
+            if let transcription = try? modelContext.fetch(descriptor).first { return transcription }
+        }
+        let completed: String? = TranscriptionStatus.completed.rawValue
+        var descriptor = FetchDescriptor<Transcription>(
+            predicate: #Predicate { $0.transcriptionStatus == completed && $0.text != "" },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        return try? modelContext.fetch(descriptor).first
+    }
+
     static func copyLastTranscription(from modelContext: ModelContext) {
         guard let lastTranscription = getLastTranscription(from: modelContext) else {
             Task { @MainActor in
@@ -57,8 +81,8 @@ class LastTranscriptionService: ObservableObject {
         }
     }
 
-    static func pasteLastTranscription(from modelContext: ModelContext) {
-        guard let lastTranscription = getLastTranscription(from: modelContext) else {
+    @MainActor static func pasteLastTranscription(from modelContext: ModelContext) {
+        guard let lastTranscription = lastFinishedTranscription(from: modelContext) else {
             ShortcutDiagnostics.notice("utility action=pasteLastTranscription result=ignored reason=no-history")
             Task { @MainActor in
                 NotificationManager.shared.showNotification(

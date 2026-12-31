@@ -309,6 +309,7 @@ class TranscriptionPipeline {
                 if didInsertSessionMetric || transcription.transcriptionStatus != TranscriptionStatus.completed.rawValue {
                     DashboardStatsCache.statsDidChange()
                 }
+                LastTranscriptionService.didFinish(transcription)
                 NotificationCenter.default.post(name: .transcriptionCompleted, object: transcription)
             } catch {
                 logger.error("Failed to save transcription: \(error, privacy: .public)")
